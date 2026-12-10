@@ -1,6 +1,6 @@
 import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { McpServer } from "@agentclientprotocol/sdk/unstable";
 import type { Agent } from "@deepseek-ai/dsh-agent";
@@ -341,6 +341,8 @@ describe("session-scoped MCP servers", () => {
     });
     const output = await h.call(h.agentOf(sessionId));
     expect(output).toContain("STDIO-SECRET");
-    expect(output).toContain(h.project.split("/").at(-1));
+    // The output is JSON, so Windows path separators arrive escaped.
+    const cwdTail = join(basename(dirname(h.project)), basename(h.project));
+    expect(output).toContain(JSON.stringify(cwdTail).slice(1, -1));
   });
 });

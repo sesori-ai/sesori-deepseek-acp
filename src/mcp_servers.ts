@@ -185,24 +185,39 @@ export async function mountMcpServers(args: {
   agentContext: Context;
   servers: readonly McpServerConfig[];
 }): Promise<McpMount> {
-  const fibers = await Promise.all(
-    args.servers.map(async (server) => {
-      const fiber = args.agentContext.plugin(McpClient, {
-        ...server,
-        startupTimeoutMs: MCP_STARTUP_TIMEOUT_MS,
-        failOnStartupError: false,
-      } as McpClient.Config);
-      await fiber;
-      return fiber;
-    }),
+  const fibers = args.servers.map((server) =>
+    args.agentContext.plugin(McpClient, {
+      ...server,
+      startupTimeoutMs: MCP_STARTUP_TIMEOUT_MS,
+      failOnStartupError: false,
+      // Client headers are credentials, never templates to expand.
+      expandTemplates: false,
+    } as McpClient.Config),
   );
+  const settled = await Promise.allSettled(fibers.map(async (fiber) => await fiber));
+  const failure = settled.find((result) => result.status === "rejected");
+  if (failure !== undefined) {
+    // Roll back the clients that did apply, so none keeps its server name reserved untracked.
+    await Promise.allSettled(fibers.map((fiber) => fiber.dispose()));
+    throw failure.reason;
+  }
   return { agentContext: args.agentContext, servers: args.servers, fibers };
+}
+
+/** Whether two validated lists configure the same servers, regardless of header or env order. */
+export function sameMcpServers(a: readonly McpServerConfig[], b: readonly McpServerConfig[]): boolean {
+  const canonical = (list: readonly McpServerConfig[]) =>
+    JSON.stringify(list.map((server) => Object.entries(server).map(([key, value]): [string, unknown] => [
+      key,
+      typeof value === "object" && !Array.isArray(value) ? Object.entries(value).sort(([x], [y]) => (x < y ? -1 : 1)) : value,
+    ]).sort(([x], [y]) => (x < y ? -1 : 1))));
+  return canonical(a) === canonical(b);
 }
 
 /**
  * Replace a live Agent's MCP clients on a later `session/load`, for example
- * with a rotated bearer token. The clients are always restarted, even for an
- * identical list, so a client that gave up reconnecting gets its tools back.
+ * with a rotated bearer token. The clients are restarted even for an identical
+ * list, so a client that gave up reconnecting gets its tools back.
  */
 export async function remountMcpServers(args: {
   mount: McpMount;

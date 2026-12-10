@@ -3,11 +3,12 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { McpServer } from "@agentclientprotocol/sdk/unstable";
+import type { Context } from "@deepseek-ai/cordis";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import { ToolCallId } from "@deepseek-ai/dsh-llm";
 import { SessionId } from "@deepseek-ai/dsh-session";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { parseMcpServers } from "../src/mcp_servers.ts";
+import { mountMcpServers, parseMcpServers, sameMcpServers } from "../src/mcp_servers.ts";
 import { createInitializeResponse } from "../src/protocol.ts";
 import { bootRuntime } from "../src/runtime.ts";
 import { connectDurableSessionAgent } from "../src/server.ts";
@@ -131,6 +132,39 @@ describe("parseMcpServers", () => {
     }
   });
 
+  it("rolls back the clients that applied when another fails to mount", async () => {
+    const disposed: string[] = [];
+    const fiber = (name: string, outcome: Promise<void>) =>
+      Object.assign(outcome.then(() => undefined), { dispose: async () => void disposed.push(name) });
+    const agentContext = {
+      plugin: (_plugin: unknown, config: { serverName: string }) =>
+        fiber(config.serverName, config.serverName === "bad" ? Promise.reject(new Error("mount failed")) : Promise.resolve()),
+    } as unknown as Context;
+    const servers = parseMcpServers({
+      cwd,
+      mcpServers: [
+        { type: "http", name: "good", url: "http://h/mcp", headers: [] },
+        { type: "http", name: "bad", url: "http://h/mcp", headers: [] },
+      ],
+    });
+    await expect(mountMcpServers({ agentContext, servers })).rejects.toThrow("mount failed");
+    expect(disposed.sort()).toEqual(["bad", "good"]);
+  });
+
+  it("treats header or env order as the same configuration", () => {
+    const a = parseMcpServers({ cwd, mcpServers: [{ type: "http", name: "s", url: "http://h/mcp", headers: [
+      { name: "A", value: "1" }, { name: "B", value: "2" },
+    ] }] });
+    const b = parseMcpServers({ cwd, mcpServers: [{ type: "http", name: "s", url: "http://h/mcp", headers: [
+      { name: "B", value: "2" }, { name: "A", value: "1" },
+    ] }] });
+    const c = parseMcpServers({ cwd, mcpServers: [{ type: "http", name: "s", url: "http://h/mcp", headers: [
+      { name: "A", value: "1" }, { name: "B", value: "3" },
+    ] }] });
+    expect(sameMcpServers(a, b)).toBe(true);
+    expect(sameMcpServers(a, c)).toBe(false);
+  });
+
   it("caps the number of servers", () => {
     const many = Array.from({ length: 33 }, (_, index) => ({ name: `s${index}`, command: "/bin/x", args: [], env: [] }));
     expect(() => parseMcpServers({ cwd, mcpServers: many })).toThrow("bounded list");
@@ -140,6 +174,16 @@ describe("parseMcpServers", () => {
 it("advertises http MCP servers but not SSE", () => {
   expect(createInitializeResponse().agentCapabilities?.mcpCapabilities).toEqual({ http: true, sse: false });
 });
+
+function logText(arg: unknown): string {
+  if (arg instanceof Error) return `${arg.message} ${arg.stack ?? ""} ${logText(arg.cause)}`;
+  if (typeof arg === "string") return arg;
+  try {
+    return JSON.stringify(arg) ?? String(arg);
+  } catch {
+    return String(arg);
+  }
+}
 
 async function harness() {
   const dir = await mkdtemp(join(tmpdir(), "mcp-servers-"));
@@ -159,6 +203,11 @@ async function harness() {
   });
   const context = await bootRuntime({ stateDir: join(dir, "state"), workspaceRoot: workspace });
   const diagnostics: string[] = [];
+  // Everything the DeepSeek runtime logs too, so token checks cover the MCP client's own logs.
+  context.logger.exporter({
+    levels: { base: 3 },
+    export: (message) => diagnostics.push(message.args.map(logText).join(" ")),
+  });
   let input!: ReadableStreamDefaultController<never>;
   const { agent: adapter } = connectDurableSessionAgent({
     createAgent: (client) =>
@@ -307,14 +356,19 @@ describe("session-scoped MCP servers", () => {
     expect(await h.call(child)).toContain("PARENT-SECRET");
     expect(callsWith(server, "parent-token")).toBe(1);
 
-    // A resident load with a rotated token remounts the live child too, and an empty list removes its tools.
-    await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: [http({ url: server.url, token: "rotated-token" })] });
+    // A rotated token is refused while the child is mid-turn, so no tool call loses its connection,
+    // and an unchanged list leaves the running child's connection alone.
+    const rotated = [http({ url: server.url, token: "rotated-token" })];
+    await expect(h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: rotated })).rejects.toThrow("sub-agent is running");
+    const initializes = server.requests.filter((request) => request.method === "initialize").length;
+    await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: [http({ url: server.url, token: "parent-token" })] });
+    expect(server.requests.filter((request) => request.method === "initialize").length).toBe(initializes + 1);
     expect(await h.call(child)).toContain("PARENT-SECRET");
-    expect(callsWith(server, "rotated-token")).toBe(1);
-    expect(callsWith(server, "parent-token")).toBe(1);
-    await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: [] });
-    expect(h.context.tools.get(TOOL, child)).toBeUndefined();
-    await expect.poll(() => server.openStreams()).toBe(0);
+
+    // Stopping the tree disposes the child, which closes its connection and drops it from the remount set.
+    await h.adapter.extMethod("deepseek/session/stop", { kind: "session", sessionId });
+    await expect.poll(() => h.context.agents.get(childId)).toBeUndefined();
+    await expect.poll(() => server.openStreams()).toBe(1);
     await h.adapter.extMethod("deepseek/session/stop", { kind: "session", sessionId });
   });
 
@@ -327,6 +381,8 @@ describe("session-scoped MCP servers", () => {
       mcpServers: [http({ url: gone.url, token: "unreachable-token" })],
     });
     expect(h.context.tools.get(TOOL, h.agentOf(sessionId))).toBeUndefined();
+    // The sink holds the MCP client's own failure log, so the check below covers it.
+    await expect.poll(() => h.diagnostics.some((line) => line.includes("connection attempt failed"))).toBe(true);
     expect(h.diagnostics.join("")).not.toContain("unreachable-token");
   });
 
@@ -349,19 +405,35 @@ describe("session-scoped MCP servers", () => {
 
   it("mounts stdio servers in the session cwd with their env", async () => {
     const h = await harness();
-    const { sessionId } = await h.adapter.newSession({
-      cwd: h.project,
-      mcpServers: [{
-        name: "sesori",
-        command: process.execPath,
-        args: [fileURLToPath(new URL("./fixtures/mcp_stdio_server.mjs", import.meta.url))],
-        env: [{ name: "FIXTURE_SECRET", value: "STDIO-SECRET" }],
-      }],
-    });
+    const stdio = {
+      name: "sesori",
+      command: process.execPath,
+      args: [fileURLToPath(new URL("./fixtures/mcp_stdio_server.mjs", import.meta.url))],
+      env: [{ name: "FIXTURE_SECRET", value: "STDIO-SECRET" }],
+    };
+    const { sessionId } = await h.adapter.newSession({ cwd: h.project, mcpServers: [stdio] });
     const output = await h.call(h.agentOf(sessionId));
     expect(output).toContain("STDIO-SECRET");
     // The output is JSON, so Windows path separators arrive escaped.
     const cwdTail = join(basename(dirname(h.project)), basename(h.project));
     expect(output).toContain(JSON.stringify(cwdTail).slice(1, -1));
+
+    // The server process exits when a reload replaces it and when the session closes.
+    const pidOf = (text: string) => Number(/pid=(\d+)/u.exec(text)?.[1]);
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const first = pidOf(output);
+    await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: [stdio] });
+    await expect.poll(() => alive(first)).toBe(false);
+    const second = pidOf(await h.call(h.agentOf(sessionId)));
+    expect(second).not.toBe(first);
+    await h.adapter.closeSession({ sessionId });
+    await expect.poll(() => alive(second)).toBe(false);
   });
 });

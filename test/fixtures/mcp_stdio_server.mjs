@@ -1,4 +1,4 @@
-// Minimal stdio MCP server: one `secret_word` tool returning $FIXTURE_SECRET plus its working directory.
+// Minimal stdio MCP server: one `secret_word` tool returning $FIXTURE_SECRET, its working directory and its pid.
 import { createInterface } from "node:readline";
 
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
@@ -28,7 +28,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       });
       return;
     case "tools/call":
-      send({ id: message.id, result: { content: [{ type: "text", text: `${process.env.FIXTURE_SECRET} ${process.cwd()}` }] } });
+      send({ id: message.id, result: { content: [{ type: "text", text: `${process.env.FIXTURE_SECRET} ${process.cwd()} pid=${process.pid}` }] } });
       return;
     default:
       send({ id: message.id, error: { code: -32601, message: "method not found" } });

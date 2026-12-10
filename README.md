@@ -32,10 +32,15 @@ duplicate names are rejected with `invalid params`. Each session mounts its own
 sessions can each use a server with the same name and its own credentials. The
 tools appear as `mcp__<server>__<tool>` and run without a permission prompt,
 since the client chose to attach them. Delegated sub-agents mount their
-parent's servers too. A server that can't be reached within 10 seconds is
-logged and skipped; the session still starts. Closing the session disconnects
-its servers. `session/load` reconnects with the list it brings, such as a
-rotated token, for the session and its live sub-agents alike. Header values
+parent's servers too, with their own connections (and stdio processes) that
+close when the sub-agent ends. A server that can't be reached within 10 seconds
+is logged and skipped; the session still starts. Each sub-agent waits up to the
+same 10 seconds before its first step while a server is down. Closing the
+session disconnects its servers. `session/load` on a live session restarts its
+servers' connections with the list it brings, such as a rotated token, in the
+session and its live sub-agents alike. A changed list is refused while the
+session or a sub-agent is running; an unchanged one leaves running sub-agents'
+connections alone. Header values
 must be visible ASCII or tab, and header and env values are never logged.
 
 ## Sesori profile plugins

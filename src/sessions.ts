@@ -73,6 +73,7 @@ import {
   mountMcpServers,
   parseMcpServers,
   remountMcpServers,
+  sameMcpServers,
   type McpMount,
   type McpServerConfig,
 } from "./mcp_servers.js";
@@ -1169,7 +1170,8 @@ export class DurableSessionAgent {
     }));
     // Delegated children are created in the subagent manager's scope, not below their parent's
     // Agent scope, so they don't see the parent's MCP tools on their own. Sesori's agents need the
-    // session's tools, so each child mounts its parent's servers before its first step.
+    // session's tools, so each child mounts its parent's servers before its first step. With a server
+    // down, that waits up to MCP_STARTUP_TIMEOUT_MS per spawn; the connections close when the child ends.
     this.#hooks.push(this.#context.on("agent/created", ({ agent }) => {
       const parentId = agent.session.header.parentSession;
       if (parentId === undefined || this.#mcpMounts.has(agent)) return undefined;
@@ -1394,7 +1396,7 @@ export class DurableSessionAgent {
         }
         handle = resident.handle;
         // A resident Agent keeps its scope, so the list (a rotated token) is remounted in place.
-        await this.#remountTree({ agent: handle.agent, servers: mcpServers });
+        await this.#remountTree({ root: handle.agent, servers: mcpServers });
       } else {
         if (this.#context.agents.get(sessionId) !== undefined) {
           throw new Error("session is already owned outside this ACP connection");
@@ -2623,12 +2625,37 @@ export class DurableSessionAgent {
    * Compose an owned session Agent: model selection plus the client's MCP servers. Without
    * servers the setup stays synchronous, exactly as before MCP support.
    */
-  /** Remount an Agent's servers, then those of the live children that inherited them. */
-  async #remountTree(args: { agent: Agent; servers: readonly McpServerConfig[] }): Promise<void> {
-    const mount = this.#mcpMounts.get(args.agent) ?? { agentContext: args.agent.ctx, servers: [], fibers: [] };
-    this.#mcpMounts.set(args.agent, await remountMcpServers({ mount, servers: args.servers }));
-    const children = [...(this.#mcpChildren.get(args.agent) ?? [])];
-    await Promise.all(children.map((child) => this.#remountTree({ agent: child, servers: args.servers })));
+  /** The Agent and every live descendant that mounted its servers. */
+  #mcpTree(agent: Agent): Agent[] {
+    return [agent, ...[...(this.#mcpChildren.get(agent) ?? [])].flatMap((child) => this.#mcpTree(child))];
+  }
+
+  #mcpMountOf(agent: Agent): McpMount {
+    return this.#mcpMounts.get(agent) ?? { agentContext: agent.ctx, servers: [], fibers: [] };
+  }
+
+  /**
+   * Remount a resident session's servers in it and its live sub-agents. A changed list (a rotated
+   * token) is refused until the session and every sub-agent are idle, so no tool call loses its connection mid-flight. An
+   * unchanged list restarts only idle Agents' clients, which revives a client that gave up
+   * reconnecting and leaves a running sub-agent's connection alone.
+   */
+  async #remountTree(args: { root: Agent; servers: readonly McpServerConfig[] }): Promise<void> {
+    const tree = this.#mcpTree(args.root);
+    const changed = tree.some((agent) => !sameMcpServers(this.#mcpMountOf(agent).servers, args.servers));
+    if (changed && tree.some((agent) => agent.status !== "idle")) {
+      throw invalidParams("cannot change MCP servers while the session or a sub-agent is running");
+    }
+    await Promise.all(tree.map(async (agent) => {
+      if (!changed && agent.status !== "idle") return;
+      try {
+        this.#mcpMounts.set(agent, await remountMcpServers({ mount: this.#mcpMountOf(agent), servers: args.servers }));
+      } catch (error) {
+        // The old clients are gone and the new ones were rolled back: record that nothing is mounted.
+        this.#mcpMounts.set(agent, { agentContext: agent.ctx, servers: [], fibers: [] });
+        throw error;
+      }
+    }));
   }
 
   #composeSession(args: { mcpServers: readonly McpServerConfig[] }): AgentSetup {

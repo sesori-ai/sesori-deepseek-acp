@@ -24,7 +24,12 @@ export interface McpHttpFixture {
  * gives each `initialize` its own MCP session id, and answers later requests
  * only for a session it opened.
  */
-export async function startMcpHttpFixture(args: { secret: string; tokens: readonly string[] }): Promise<McpHttpFixture> {
+export async function startMcpHttpFixture(args: {
+  secret: string;
+  tokens: readonly string[];
+  /** Awaited before each `initialize` answer, so a test can hold a client mid-connect. */
+  beforeInitialize?: () => Promise<void>;
+}): Promise<McpHttpFixture> {
   const requests: McpFixtureRequest[] = [];
   const streams = new Set<object>();
   const sessions = new Set<string>();
@@ -82,13 +87,13 @@ export async function startMcpHttpFixture(args: { secret: string; tokens: readon
           .end(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...payload }));
       switch (message.method) {
         case "initialize":
-          reply({
+          void (args.beforeInitialize?.() ?? Promise.resolve()).then(() => reply({
             result: {
               protocolVersion: "2025-06-18",
               capabilities: { tools: {} },
               serverInfo: { name: "fixture", version: "1.0.0" },
             },
-          });
+          }));
           return;
         case "ping":
           reply({ result: {} });

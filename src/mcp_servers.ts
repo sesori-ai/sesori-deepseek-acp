@@ -185,22 +185,28 @@ export async function mountMcpServers(args: {
   agentContext: Context;
   servers: readonly McpServerConfig[];
 }): Promise<McpMount> {
-  const fibers = args.servers.map((server) =>
-    args.agentContext.plugin(McpClient, {
-      ...server,
-      startupTimeoutMs: MCP_STARTUP_TIMEOUT_MS,
-      failOnStartupError: false,
-      // Client headers are credentials, never templates to expand.
-      expandTemplates: false,
-    } as McpClient.Config),
-  );
+  const fibers: Fiber[] = [];
+  // Roll back the clients that did apply, so none keeps its server name reserved untracked.
+  const rollBack = async (reason: unknown): Promise<never> => {
+    await Promise.allSettled(fibers.map((fiber) => fiber.dispose()));
+    throw reason;
+  };
+  try {
+    for (const server of args.servers) {
+      fibers.push(args.agentContext.plugin(McpClient, {
+        ...server,
+        startupTimeoutMs: MCP_STARTUP_TIMEOUT_MS,
+        failOnStartupError: false,
+        // Client headers are credentials, never templates to expand.
+        expandTemplates: false,
+      } as McpClient.Config));
+    }
+  } catch (error) {
+    return rollBack(error);
+  }
   const settled = await Promise.allSettled(fibers.map(async (fiber) => await fiber));
   const failure = settled.find((result) => result.status === "rejected");
-  if (failure !== undefined) {
-    // Roll back the clients that did apply, so none keeps its server name reserved untracked.
-    await Promise.allSettled(fibers.map((fiber) => fiber.dispose()));
-    throw failure.reason;
-  }
+  if (failure !== undefined) return rollBack(failure.reason);
   return { agentContext: args.agentContext, servers: args.servers, fibers };
 }
 

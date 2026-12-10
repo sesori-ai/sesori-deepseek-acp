@@ -149,6 +149,17 @@ describe("parseMcpServers", () => {
     });
     await expect(mountMcpServers({ agentContext, servers })).rejects.toThrow("mount failed");
     expect(disposed.sort()).toEqual(["bad", "good"]);
+
+    // A client that throws before returning its fiber still rolls back the ones before it.
+    disposed.length = 0;
+    const throwing = {
+      plugin: (_plugin: unknown, config: { serverName: string }) => {
+        if (config.serverName === "bad") throw new Error("plugin threw");
+        return fiber(config.serverName, Promise.resolve());
+      },
+    } as unknown as Context;
+    await expect(mountMcpServers({ agentContext: throwing, servers })).rejects.toThrow("plugin threw");
+    expect(disposed).toEqual(["good"]);
   });
 
   it("treats header or env order as the same configuration", () => {
@@ -163,6 +174,10 @@ describe("parseMcpServers", () => {
     ] }] });
     expect(sameMcpServers(a, b)).toBe(true);
     expect(sameMcpServers(a, c)).toBe(false);
+    const stdio = (env: { name: string; value: string }[]) =>
+      parseMcpServers({ cwd, mcpServers: [{ name: "s", command: "/bin/x", args: [], env }] });
+    expect(sameMcpServers(stdio([{ name: "A", value: "1" }, { name: "B", value: "2" }]), stdio([{ name: "B", value: "2" }, { name: "A", value: "1" }]))).toBe(true);
+    expect(sameMcpServers(stdio([{ name: "A", value: "1" }]), stdio([{ name: "A", value: "2" }]))).toBe(false);
   });
 
   it("caps the number of servers", () => {
@@ -248,7 +263,7 @@ async function harness() {
   return { context, adapter, project, diagnostics, agentOf, call };
 }
 
-async function fixture(args: { secret: string; tokens: readonly string[] }): Promise<McpHttpFixture> {
+async function fixture(args: Parameters<typeof startMcpHttpFixture>[0]): Promise<McpHttpFixture> {
   const server = await startMcpHttpFixture(args);
   cleanups.push(() => server.close());
   return server;
@@ -370,6 +385,95 @@ describe("session-scoped MCP servers", () => {
     await expect.poll(() => h.context.agents.get(childId)).toBeUndefined();
     await expect.poll(() => server.openStreams()).toBe(1);
     await h.adapter.extMethod("deepseek/session/stop", { kind: "session", sessionId });
+  });
+
+  it("counts a sub-agent started before the first server when a load adds one", async () => {
+    const h = await harness();
+    const server = await fixture({ secret: "LATE-SECRET", tokens: ["late-token"] });
+    const { sessionId } = await h.adapter.newSession({ cwd: h.project, mcpServers: [] });
+    const root = h.agentOf(sessionId);
+    const started: SessionId[] = [];
+    h.context.on("subagent/start", ({ id }) => {
+      started.push(id);
+    });
+    await h.context.tools.execute({
+      agent: root,
+      signal: new AbortController().signal,
+      calls: [{
+        type: "tool-call",
+        id: ToolCallId(crypto.randomUUID()),
+        name: "subagent",
+        arguments: JSON.stringify({ description: "child", prompt: "wait" }),
+      }],
+    });
+    const childId = started.at(-1);
+    if (childId === undefined) throw new Error("the delegation started no child");
+    const servers = [http({ url: server.url, token: "late-token" })];
+
+    // The child is part of the tree even with nothing inherited, so it is not silently left without the tools.
+    await expect(h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: servers })).rejects.toThrow("sub-agent is running");
+    expect(h.context.tools.get(TOOL, root)).toBeUndefined();
+
+    await h.adapter.extMethod("deepseek/session/stop", { kind: "session", sessionId });
+    await expect.poll(() => h.context.agents.get(childId)).toBeUndefined();
+    // The child's end wakes the root; stop that turn too.
+    await h.adapter.extMethod("deepseek/session/stop", { kind: "session", sessionId });
+    await expect.poll(() => root.status).toBe("idle");
+    await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: servers });
+    expect(await h.call(root)).toContain("LATE-SECRET");
+  });
+
+  it("holds a tool call that starts during a remount until the new client is up", async () => {
+    const h = await harness();
+    let hold: PromiseWithResolvers<void> | undefined;
+    const server = await fixture({
+      secret: "HELD-SECRET",
+      tokens: ["held-token"],
+      beforeInitialize: () => hold?.promise ?? Promise.resolve(),
+    });
+    const servers = [http({ url: server.url, token: "held-token" })];
+    const { sessionId } = await h.adapter.newSession({ cwd: h.project, mcpServers: servers });
+    const root = h.agentOf(sessionId);
+    expect(await h.call(root)).toContain("HELD-SECRET");
+
+    const initializes = () => server.requests.filter((request) => request.method === "initialize");
+    const before = initializes().length;
+    hold = Promise.withResolvers<void>();
+    const load = h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: servers });
+    // The old client is closed and the new one is waiting on `initialize`.
+    await expect.poll(() => initializes().length).toBe(before + 1);
+    let answered = false;
+    const call = h.call(root).then((result) => {
+      answered = true;
+      return result;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(answered).toBe(false);
+
+    hold.resolve();
+    await load;
+    expect(await call).toContain("HELD-SECRET");
+    const calls = server.requests.filter((request) => request.method === "tools/call");
+    expect(calls.at(-1)?.session).toBe(initializes().at(-1)?.session);
+  });
+
+  it("leaves nothing mounted when a remount fails, and a later load restores the tools", async () => {
+    const h = await harness();
+    const server = await fixture({ secret: "RETRY-SECRET", tokens: ["retry-token"] });
+    const servers = [http({ url: server.url, token: "retry-token" })];
+    const { sessionId } = await h.adapter.newSession({ cwd: h.project, mcpServers: servers });
+    const root = h.agentOf(sessionId);
+    const plugin = root.ctx.plugin;
+    root.ctx.plugin = (() => {
+      throw new Error("mount refused");
+    }) as typeof plugin;
+    await expect(h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: servers })).rejects.toThrow();
+    expect(h.context.tools.get(TOOL, root)).toBeUndefined();
+    await expect.poll(() => server.openStreams()).toBe(0);
+
+    root.ctx.plugin = plugin;
+    await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: servers });
+    expect(await h.call(root)).toContain("RETRY-SECRET");
   });
 
   it("keeps session/new working when a server is unreachable", async () => {

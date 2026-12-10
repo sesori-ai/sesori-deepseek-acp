@@ -33,6 +33,7 @@ import {
   installModelSelection,
   type Agent,
   type AgentHandle,
+  type AgentSetup,
   type AssistantStreamFrame,
   type ModelSelection,
 } from "@deepseek-ai/dsh-agent";
@@ -1167,14 +1168,16 @@ export class DurableSessionAgent {
     // Delegated children are created in the subagent manager's scope, not below their parent's
     // Agent scope, so they don't see the parent's MCP tools on their own. Sesori's agents need the
     // session's tools, so each child mounts its parent's servers before its first step.
-    this.#hooks.push(this.#context.on("agent/created", async ({ agent }) => {
+    this.#hooks.push(this.#context.on("agent/created", ({ agent }) => {
       const parentId = agent.session.header.parentSession;
       if (parentId === undefined || this.#mcpMounts.has(agent)) return undefined;
       const parent = this.#context.agents.get(parentId);
       const inherited = parent === undefined ? undefined : this.#mcpMounts.get(parent);
       if (inherited === undefined || inherited.servers.length === 0) return undefined;
-      this.#mcpMounts.set(agent, await mountMcpServers({ agentContext: agent.ctx, servers: inherited.servers }));
-      return undefined;
+      return mountMcpServers({ agentContext: agent.ctx, servers: inherited.servers }).then((mount) => {
+        this.#mcpMounts.set(agent, mount);
+        return undefined;
+      });
     }));
     this.#hooks.push(this.#context.on("subagent/start", (info: SubagentRunInfo) => {
       this.#childStarted(info);
@@ -1301,12 +1304,7 @@ export class DurableSessionAgent {
         sessionId,
         meta: { cwd: params.cwd },
         agentOptions: this.#defaultSelection(),
-        setup: async (agentContext, agent) => {
-          installModelSelection(agentContext);
-          if (mcpServers.length > 0) {
-            this.#mcpMounts.set(agent, await mountMcpServers({ agentContext, servers: mcpServers }));
-          }
-        },
+        setup: this.#composeSession({ mcpServers }),
       });
       if (this.#closed) throw new Error("adapter disposed during session creation");
       if (handle.agent.session.id !== sessionId || this.#sessions.has(sessionId)) {
@@ -1394,15 +1392,10 @@ export class DurableSessionAgent {
         handle = await this.#context.agents.resume({
           resumeSessionId: sessionId,
           agentOptions: this.#defaultSelection(),
-          setup: async (agentContext, agent) => {
-            installModelSelection(agentContext);
-            if (mcpServers.length > 0) {
-              this.#mcpMounts.set(agent, await mountMcpServers({ agentContext, servers: mcpServers }));
-            }
-          },
+          setup: this.#composeSession({ mcpServers }),
         });
         resumed = true;
-          if (this.#closed || this.#sessions.has(sessionId)) {
+        if (this.#closed || this.#sessions.has(sessionId)) {
           throw new Error("adapter ownership changed during session load");
         }
         this.#sessions.set(sessionId, {
@@ -2614,6 +2607,20 @@ export class DurableSessionAgent {
       ...(inflight === undefined ? [] : [inflight.completion.promise]),
     ]);
     if (handleFailure !== undefined) throw handleFailure.error;
+  }
+
+  /**
+   * Compose an owned session Agent: model selection plus the client's MCP servers. Without
+   * servers the setup stays synchronous, exactly as before MCP support.
+   */
+  #composeSession(args: { mcpServers: readonly McpServerConfig[] }): AgentSetup {
+    return (agentContext, agent) => {
+      installModelSelection(agentContext);
+      if (args.mcpServers.length === 0) return undefined;
+      return mountMcpServers({ agentContext, servers: args.mcpServers }).then((mount) => {
+        this.#mcpMounts.set(agent, mount);
+      });
+    };
   }
 
   #diagnose(operation: string, sessionId: SessionId | undefined, error: unknown): void {

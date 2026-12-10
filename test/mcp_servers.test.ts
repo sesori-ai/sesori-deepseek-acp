@@ -93,6 +93,8 @@ describe("parseMcpServers", () => {
     ["an oversized url", [{ type: "http", name: "s", url: `http://h/${"a".repeat(5000)}`, headers: [] }], "bounded"],
     ["an empty command", [{ name: "s", command: "", args: [], env: [] }], "command"],
     ["non-string args", [{ name: "s", command: "/bin/x", args: [1], env: [] }], "args"],
+    ["null args", [{ name: "s", command: "/bin/x", args: null, env: [] }], "args"],
+    ["null env", [{ name: "s", command: "/bin/x", args: [], env: null }], "env"],
   ])("rejects %s", (_label, mcpServers, message) => {
     expect(() => parseMcpServers({ cwd, mcpServers })).toThrow(message);
   });
@@ -111,6 +113,8 @@ describe("parseMcpServers", () => {
         ],
       },
       { type: "http", name: "s", url: "http://h/mcp", headers: [{ name: "X", value: `${secret}\0` }] },
+      { type: "http", name: "s", url: "http://h/mcp", headers: [{ name: "X", value: `${secret}\r\nX-Injected: 1` }] },
+      { type: "http", name: "s", url: "http://h/mcp", headers: [{ name: "X", value: `${secret}\u0001` }] },
       { name: "s", command: "/bin/x", args: [], env: [{ name: "1BAD", value: secret }] },
       { type: "http", name: "s", url: "http://h/mcp", headers: Array.from({ length: 65 }, () => ({ name: "X", value: secret })) },
     ];
@@ -141,8 +145,11 @@ async function harness() {
   const dir = await mkdtemp(join(tmpdir(), "mcp-servers-"));
   const home = join(dir, "home");
   const project = join(dir, "project");
+  // A workspace root apart from the session cwd, so a server launched in the wrong folder shows.
+  const workspace = join(dir, "workspace");
   await cp(new URL("./fixtures/dsh-home", import.meta.url), home, { recursive: true });
   await mkdir(project);
+  await mkdir(workspace);
   const previous = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
   cleanups.push(async () => {
@@ -150,7 +157,7 @@ async function harness() {
     else process.env.DSH_HOME = previous;
     await rm(dir, { recursive: true, force: true });
   });
-  const context = await bootRuntime({ stateDir: join(dir, "state"), workspaceRoot: project });
+  const context = await bootRuntime({ stateDir: join(dir, "state"), workspaceRoot: workspace });
   const diagnostics: string[] = [];
   let input!: ReadableStreamDefaultController<never>;
   const { agent: adapter } = connectDurableSessionAgent({
@@ -245,10 +252,12 @@ describe("session-scoped MCP servers", () => {
     expect(callsWith(server, "new-token")).toBe(1);
     await expect.poll(() => server.openStreams()).toBe(1);
 
-    // An identical list keeps the live connection.
+    // An identical list still restarts the client, so one that gave up reconnecting gets its tools back.
     const initializes = server.requests.filter((request) => request.method === "initialize").length;
     await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: [http({ url: server.url, token: "new-token" })] });
-    expect(server.requests.filter((request) => request.method === "initialize").length).toBe(initializes);
+    expect(server.requests.filter((request) => request.method === "initialize").length).toBe(initializes + 1);
+    expect(await h.call(h.agentOf(sessionId))).toContain("SECRET");
+    await expect.poll(() => server.openStreams()).toBe(1);
 
     // A load after close rebuilds the Agent with the list it is given.
     await h.adapter.closeSession({ sessionId });
@@ -257,6 +266,7 @@ describe("session-scoped MCP servers", () => {
     expect(await h.call(h.agentOf(sessionId))).toContain("SECRET");
     expect(callsWith(server, "newest-token")).toBe(1);
     expect(callsWith(server, "old-token")).toBe(1);
+    expect(callsWith(server, "new-token")).toBe(2);
 
     // Loading without servers removes the tools.
     await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: [] });
@@ -266,7 +276,7 @@ describe("session-scoped MCP servers", () => {
 
   it("lets delegated sub-agents use the session's MCP tools", async () => {
     const h = await harness();
-    const server = await fixture({ secret: "PARENT-SECRET", tokens: ["parent-token"] });
+    const server = await fixture({ secret: "PARENT-SECRET", tokens: ["parent-token", "rotated-token"] });
     const { sessionId } = await h.adapter.newSession({
       cwd: h.project,
       mcpServers: [http({ url: server.url, token: "parent-token" })],
@@ -296,6 +306,15 @@ describe("session-scoped MCP servers", () => {
     expect(h.context.tools.get(TOOL, child)).toBeDefined();
     expect(await h.call(child)).toContain("PARENT-SECRET");
     expect(callsWith(server, "parent-token")).toBe(1);
+
+    // A resident load with a rotated token remounts the live child too, and an empty list removes its tools.
+    await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: [http({ url: server.url, token: "rotated-token" })] });
+    expect(await h.call(child)).toContain("PARENT-SECRET");
+    expect(callsWith(server, "rotated-token")).toBe(1);
+    expect(callsWith(server, "parent-token")).toBe(1);
+    await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: [] });
+    expect(h.context.tools.get(TOOL, child)).toBeUndefined();
+    await expect.poll(() => server.openStreams()).toBe(0);
     await h.adapter.extMethod("deepseek/session/stop", { kind: "session", sessionId });
   });
 

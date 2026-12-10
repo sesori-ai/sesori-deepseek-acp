@@ -34,8 +34,9 @@ tools appear as `mcp__<server>__<tool>` and run without a permission prompt,
 since the client chose to attach them. Delegated sub-agents mount their
 parent's servers too. A server that can't be reached within 10 seconds is
 logged and skipped; the session still starts. Closing the session disconnects
-its servers; `session/load` with a changed list, such as a rotated token,
-reconnects. Header and env values are never logged.
+its servers. `session/load` reconnects with the list it brings, such as a
+rotated token, for the session and its live sub-agents alike. Header values
+must be visible ASCII or tab, and header and env values are never logged.
 
 ## Sesori profile plugins
 

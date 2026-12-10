@@ -6,6 +6,8 @@ export interface McpFixtureRequest {
   method: string;
   tool?: string;
   authorization: string | undefined;
+  /** The MCP session the request belonged to; `initialize` reports the one it opened. */
+  session: string | undefined;
 }
 
 export interface McpHttpFixture {
@@ -18,16 +20,27 @@ export interface McpHttpFixture {
 
 /**
  * A minimal streamable-HTTP MCP server with one `secret_word` tool. It only
- * answers requests carrying `Authorization: Bearer <token>` for one of `tokens`.
+ * answers requests carrying `Authorization: Bearer <token>` for one of `tokens`,
+ * gives each `initialize` its own MCP session id, and answers later requests
+ * only for a session it opened.
  */
 export async function startMcpHttpFixture(args: { secret: string; tokens: readonly string[] }): Promise<McpHttpFixture> {
   const requests: McpFixtureRequest[] = [];
   const streams = new Set<object>();
+  const sessions = new Set<string>();
+  let nextSession = 1;
   const server: Server = createServer((req, res) => {
     const authorization = req.headers.authorization;
     const authorized = args.tokens.some((token) => authorization === `Bearer ${token}`);
+    const header = req.headers["mcp-session-id"];
+    const session = typeof header === "string" ? header : undefined;
+    const known = session !== undefined && sessions.has(session);
     if (req.method !== "POST") {
-      requests.push({ method: req.method ?? "", authorization });
+      requests.push({ method: req.method ?? "", authorization, session });
+      if (req.method === "GET" && authorized && !known) {
+        res.writeHead(404).end();
+        return;
+      }
       if (req.method === "GET" && authorized) {
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
         res.write(": open\n\n");
@@ -43,22 +56,29 @@ export async function startMcpHttpFixture(args: { secret: string; tokens: readon
     req.on("data", (chunk: Buffer) => (body += chunk.toString("utf8")));
     req.on("end", () => {
       const message = JSON.parse(body) as { id?: number | string; method: string; params?: { name?: string } };
+      const opened = message.method === "initialize" ? `fixture-session-${nextSession++}` : undefined;
       requests.push({
         method: message.method,
         ...(message.params?.name === undefined ? {} : { tool: message.params.name }),
         authorization,
+        session: opened ?? session,
       });
       if (!authorized) {
         res.writeHead(401, { "content-type": "application/json" }).end("{}");
         return;
       }
+      if (opened === undefined && !known) {
+        res.writeHead(404, { "content-type": "application/json" }).end("{}");
+        return;
+      }
+      if (opened !== undefined) sessions.add(opened);
       if (message.id === undefined) {
         res.writeHead(202).end();
         return;
       }
       const reply = (payload: Record<string, unknown>) =>
         res
-          .writeHead(200, { "content-type": "application/json", "mcp-session-id": "fixture-session" })
+          .writeHead(200, { "content-type": "application/json", "mcp-session-id": opened ?? session ?? "" })
           .end(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...payload }));
       switch (message.method) {
         case "initialize":
@@ -87,6 +107,10 @@ export async function startMcpHttpFixture(args: { secret: string; tokens: readon
           });
           return;
         case "tools/call":
+          if (message.params?.name !== "secret_word") {
+            reply({ error: { code: -32602, message: "unknown tool" } });
+            return;
+          }
           reply({ result: { content: [{ type: "text", text: args.secret }] } });
           return;
         default:

@@ -47,10 +47,14 @@ function boundedString(value: unknown, max: number): value is string {
   return typeof value === "string" && value.length <= max && !value.includes("\0");
 }
 
+/** Header values allow tab and visible ASCII only: CR, LF and other controls could inject headers. */
+const HEADER_VALUE_PATTERN = /^[\t\x20-\x7e]*$/u;
+
 function nameValuePairs(args: {
   value: unknown;
   max: number;
   namePattern: RegExp;
+  valuePattern: RegExp | undefined;
   maxValueLength: number;
   label: string;
   caseInsensitive: boolean;
@@ -65,7 +69,8 @@ function nameValuePairs(args: {
       !isRecord(entry) ||
       typeof entry.name !== "string" ||
       !args.namePattern.test(entry.name) ||
-      !boundedString(entry.value, args.maxValueLength)
+      !boundedString(entry.value, args.maxValueLength) ||
+      (args.valuePattern !== undefined && !args.valuePattern.test(entry.value))
     ) {
       // Never echo the entry: header and env values carry credentials.
       throw invalid(`invalid MCP server ${args.label} entry`);
@@ -107,6 +112,7 @@ function parseServer(server: unknown, cwd: string): McpServerConfig {
         value: server.headers,
         max: MAX_HEADERS,
         namePattern: HEADER_NAME_PATTERN,
+        valuePattern: HEADER_VALUE_PATTERN,
         maxValueLength: MAX_HEADER_VALUE_LENGTH,
         label: "header",
         caseInsensitive: true,
@@ -118,7 +124,7 @@ function parseServer(server: unknown, cwd: string): McpServerConfig {
   if (!boundedString(server.command, MAX_COMMAND_LENGTH) || server.command.length === 0) {
     throw invalid("MCP server command must be a non-empty bounded string");
   }
-  const rawArgs = server.args ?? [];
+  const rawArgs = server.args === undefined ? [] : server.args;
   if (
     !Array.isArray(rawArgs) ||
     rawArgs.length > MAX_ARGS ||
@@ -132,9 +138,10 @@ function parseServer(server: unknown, cwd: string): McpServerConfig {
     command: server.command,
     args: [...(rawArgs as string[])],
     env: nameValuePairs({
-      value: server.env ?? [],
+      value: server.env === undefined ? [] : server.env,
       max: MAX_ENV,
       namePattern: ENV_NAME_PATTERN,
+      valuePattern: undefined,
       maxValueLength: MAX_ENV_VALUE_LENGTH,
       label: "env",
       caseInsensitive: false,
@@ -193,15 +200,15 @@ export async function mountMcpServers(args: {
 }
 
 /**
- * Replace a live Agent's MCP clients when a later `session/load` brings a
- * different list, for example a rotated bearer token. An identical list keeps
- * the current connections.
+ * Replace a live Agent's MCP clients on a later `session/load`, for example
+ * with a rotated bearer token. The clients are always restarted, even for an
+ * identical list, so a client that gave up reconnecting gets its tools back.
  */
 export async function remountMcpServers(args: {
   mount: McpMount;
   servers: readonly McpServerConfig[];
 }): Promise<McpMount> {
-  if (JSON.stringify(args.mount.servers) === JSON.stringify(args.servers)) return args.mount;
+  if (args.mount.fibers.length === 0 && args.servers.length === 0) return args.mount;
   await Promise.all(args.mount.fibers.map((fiber) => fiber.dispose()));
   return mountMcpServers({ agentContext: args.mount.agentContext, servers: args.servers });
 }

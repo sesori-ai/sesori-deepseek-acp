@@ -1125,6 +1125,8 @@ export class DurableSessionAgent {
   readonly #children = new Map<SessionId, ChildRecord>();
   /** Client-supplied MCP servers mounted in each owned session Agent; they dispose with the Agent. */
   readonly #mcpMounts = new WeakMap<Agent, McpMount>();
+  /** Live children that mounted their parent's servers, so a remount reaches them too. */
+  readonly #mcpChildren = new Map<Agent, Set<Agent>>();
   readonly #callScope = new AsyncLocalStorage<SubagentCallScope | undefined>();
   readonly #assistantAttempts = new Map<string, { turn: number; step: number }>();
   readonly #hooks: (() => void)[] = [];
@@ -1172,12 +1174,22 @@ export class DurableSessionAgent {
       const parentId = agent.session.header.parentSession;
       if (parentId === undefined || this.#mcpMounts.has(agent)) return undefined;
       const parent = this.#context.agents.get(parentId);
-      const inherited = parent === undefined ? undefined : this.#mcpMounts.get(parent);
+      if (parent === undefined) return undefined;
+      const inherited = this.#mcpMounts.get(parent);
       if (inherited === undefined || inherited.servers.length === 0) return undefined;
       return mountMcpServers({ agentContext: agent.ctx, servers: inherited.servers }).then((mount) => {
         this.#mcpMounts.set(agent, mount);
+        const siblings = this.#mcpChildren.get(parent) ?? new Set<Agent>();
+        siblings.add(agent);
+        this.#mcpChildren.set(parent, siblings);
         return undefined;
       });
+    }));
+    this.#hooks.push(this.#context.on("agent/disposed", ({ agent }) => {
+      this.#mcpChildren.delete(agent);
+      const parentId = agent.session.header.parentSession;
+      const parent = parentId === undefined ? undefined : this.#context.agents.get(parentId);
+      if (parent !== undefined) this.#mcpChildren.get(parent)?.delete(agent);
     }));
     this.#hooks.push(this.#context.on("subagent/start", (info: SubagentRunInfo) => {
       this.#childStarted(info);
@@ -1381,10 +1393,8 @@ export class DurableSessionAgent {
           throw new Error("owned session is no longer registered");
         }
         handle = resident.handle;
-        // A resident Agent keeps its scope, so a changed list (a rotated token) is remounted in place.
-        const mount = this.#mcpMounts.get(handle.agent) ?? { agentContext: handle.agent.ctx, servers: [], fibers: [] };
-        const remounted = await remountMcpServers({ mount, servers: mcpServers });
-        if (remounted !== mount) this.#mcpMounts.set(handle.agent, remounted);
+        // A resident Agent keeps its scope, so the list (a rotated token) is remounted in place.
+        await this.#remountTree({ agent: handle.agent, servers: mcpServers });
       } else {
         if (this.#context.agents.get(sessionId) !== undefined) {
           throw new Error("session is already owned outside this ACP connection");
@@ -2613,6 +2623,14 @@ export class DurableSessionAgent {
    * Compose an owned session Agent: model selection plus the client's MCP servers. Without
    * servers the setup stays synchronous, exactly as before MCP support.
    */
+  /** Remount an Agent's servers, then those of the live children that inherited them. */
+  async #remountTree(args: { agent: Agent; servers: readonly McpServerConfig[] }): Promise<void> {
+    const mount = this.#mcpMounts.get(args.agent) ?? { agentContext: args.agent.ctx, servers: [], fibers: [] };
+    this.#mcpMounts.set(args.agent, await remountMcpServers({ mount, servers: args.servers }));
+    const children = [...(this.#mcpChildren.get(args.agent) ?? [])];
+    await Promise.all(children.map((child) => this.#remountTree({ agent: child, servers: args.servers })));
+  }
+
   #composeSession(args: { mcpServers: readonly McpServerConfig[] }): AgentSetup {
     return (agentContext, agent) => {
       installModelSelection(agentContext);

@@ -2,7 +2,7 @@ import { PROTOCOL_VERSION, type InitializeResponse } from "@agentclientprotocol/
 
 export const ADAPTER_NAME = "sesori-deepseek-acp";
 export const ADAPTER_TITLE = "Sesori DeepSeek";
-export const ADAPTER_VERSION = "0.2.5";
+export const ADAPTER_VERSION = "0.3.0";
 export const DEEPSEEK_HARNESS_VERSION = "0.2.2-rc.5";
 export const ACP_SDK_VERSION = "2.12.1";
 export const EXTENSION_PROTOCOL_VERSION = 2;
@@ -30,6 +30,7 @@ export function createInitializeResponse(): InitializeResponse {
     agentCapabilities: {
       loadSession: true,
       promptCapabilities: { image: true },
+      mcpCapabilities: { http: true, sse: false },
       sessionCapabilities: { list: {}, close: {} },
     },
     agentInfo: {

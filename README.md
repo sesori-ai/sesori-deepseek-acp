@@ -21,6 +21,33 @@ node dist/src/bin.js serve --state-dir /absolute/writable/directory
 warning; plugins should use stderr or a Harness logger. Local diagnostics never
 include protocol frames, prompts, transcripts, credentials, or tool payloads.
 
+## Client MCP servers
+
+`initialize` advertises `mcpCapabilities.http`. `session/new` and
+`session/load` accept ACP `mcpServers` entries of type `http` (streamable HTTP,
+with headers) and stdio (`command`, `args`, `env`, run in the session `cwd`).
+SSE and ACP-transport entries, names outside `[A-Za-z0-9_-]{1,32}`, and
+duplicate names are rejected with `invalid params`. Each session mounts its own
+`@deepseek-ai/dsh-mcp-client` instances in its Agent scope, so concurrent
+sessions can each use a server with the same name and its own credentials. The
+tools appear as `mcp__<server>__<tool>` and run without a permission prompt,
+since the client chose to attach them. Delegated sub-agents mount their
+parent's servers too, with their own connections (and stdio processes) that
+close when the sub-agent ends. A server that can't be reached within 10 seconds
+is logged and skipped; the session still starts. Each sub-agent waits up to the
+same 10 seconds before its first step while a server is down. Closing the
+session disconnects its servers. `session/load` on a live session restarts its
+servers' connections with the list it brings, such as a rotated token, in the
+session and its live sub-agents alike. A changed list is refused while the
+session or a sub-agent is running; an unchanged one leaves running sub-agents'
+connections alone: a sub-agent busy during an unchanged load keeps its current
+connections. Tool calls that start during the restart wait until the restart
+attempt finishes, whether or not the new connections came up (an unreachable
+server is skipped as at startup). If a restart fails, the load fails and every
+Agent it restarted is left with no client servers until the next successful
+load. Header values
+must be visible ASCII or tab, and header and env values are never logged.
+
 ## Sesori profile plugins
 
 Install DeepSeek plugin bundles into the dedicated profile with the normal

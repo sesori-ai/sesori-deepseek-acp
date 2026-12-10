@@ -40,9 +40,12 @@ session disconnects its servers. `session/load` on a live session restarts its
 servers' connections with the list it brings, such as a rotated token, in the
 session and its live sub-agents alike. A changed list is refused while the
 session or a sub-agent is running; an unchanged one leaves running sub-agents'
-connections alone. Tool calls that start during the restart wait for the new
-connections. If a restart fails, the load fails and the session is left with no
-client servers until the next successful load. Header values
+connections alone: a sub-agent busy during an unchanged load keeps its current
+connections. Tool calls that start during the restart wait until the restart
+attempt finishes, whether or not the new connections came up (an unreachable
+server is skipped as at startup). If a restart fails, the load fails and every
+Agent it restarted is left with no client servers until the next successful
+load. Header values
 must be visible ASCII or tab, and header and env values are never logged.
 
 ## Sesori profile plugins

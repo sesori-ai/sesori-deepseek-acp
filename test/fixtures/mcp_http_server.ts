@@ -87,13 +87,16 @@ export async function startMcpHttpFixture(args: {
           .end(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...payload }));
       switch (message.method) {
         case "initialize":
-          void (args.beforeInitialize?.() ?? Promise.resolve()).then(() => reply({
+          (args.beforeInitialize?.() ?? Promise.resolve()).then(() => reply({
             result: {
               protocolVersion: "2025-06-18",
               capabilities: { tools: {} },
               serverInfo: { name: "fixture", version: "1.0.0" },
             },
-          }));
+          }), () => {
+            // A failed hold fails the request instead of leaving it hanging.
+            if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" }).end("{}");
+          });
           return;
         case "ping":
           reply({ result: {} });

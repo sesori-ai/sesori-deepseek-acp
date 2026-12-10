@@ -1,0 +1,346 @@
+import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { McpServer } from "@agentclientprotocol/sdk/unstable";
+import type { Agent } from "@deepseek-ai/dsh-agent";
+import { ToolCallId } from "@deepseek-ai/dsh-llm";
+import { SessionId } from "@deepseek-ai/dsh-session";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseMcpServers } from "../src/mcp_servers.ts";
+import { createInitializeResponse } from "../src/protocol.ts";
+import { bootRuntime } from "../src/runtime.ts";
+import { connectDurableSessionAgent } from "../src/server.ts";
+import { DurableSessionAgent } from "../src/sessions.ts";
+import { createMemorySubagentBindingStore } from "../src/subagent_bindings.ts";
+import { startMcpHttpFixture, type McpHttpFixture } from "./fixtures/mcp_http_server.ts";
+
+const TOOL = "mcp__sesori__secret_word";
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  vi.restoreAllMocks();
+});
+
+function http(args: { url: string; token: string; name?: string }): McpServer {
+  return {
+    type: "http",
+    name: args.name ?? "sesori",
+    url: args.url,
+    headers: [{ name: "Authorization", value: `Bearer ${args.token}` }],
+  };
+}
+
+describe("parseMcpServers", () => {
+  const cwd = "/work/project";
+
+  it("maps http entries to streamable-http with a header dictionary", () => {
+    expect(
+      parseMcpServers({
+        cwd,
+        mcpServers: [
+          {
+            type: "http",
+            name: "sesori",
+            url: "http://127.0.0.1:4000/mcp",
+            headers: [
+              { name: "Authorization", value: "Bearer secret-token" },
+              { name: "X-Extra", value: "1" },
+            ],
+          },
+        ],
+      }),
+    ).toEqual([
+      {
+        transport: "streamable-http",
+        serverName: "sesori",
+        url: "http://127.0.0.1:4000/mcp",
+        headers: { Authorization: "Bearer secret-token", "X-Extra": "1" },
+      },
+    ]);
+  });
+
+  it("maps stdio entries, with or without a type, using the session cwd", () => {
+    const stdio = { name: "local", command: "/usr/bin/tool", args: ["--serve"], env: [{ name: "TOKEN", value: "v" }] };
+    const expected = {
+      transport: "stdio",
+      serverName: "local",
+      command: "/usr/bin/tool",
+      args: ["--serve"],
+      env: { TOKEN: "v" },
+      cwd,
+    };
+    expect(parseMcpServers({ cwd, mcpServers: [stdio] })).toEqual([expected]);
+    expect(parseMcpServers({ cwd, mcpServers: [{ ...stdio, type: "stdio" }] })).toEqual([expected]);
+    expect(parseMcpServers({ cwd, mcpServers: [] })).toEqual([]);
+  });
+
+  it.each([
+    ["sse", [{ type: "sse", name: "s", url: "http://127.0.0.1/mcp", headers: [] }], "SSE MCP servers are not supported"],
+    ["acp", [{ type: "acp", name: "s", serverId: "x" }], "unsupported MCP server transport"],
+    ["a bad name", [{ type: "http", name: "has space", url: "http://127.0.0.1/mcp", headers: [] }], "name must match"],
+    ["a long name", [{ type: "http", name: "x".repeat(33), url: "http://127.0.0.1/mcp", headers: [] }], "name must match"],
+    [
+      "duplicate names",
+      [
+        { type: "http", name: "sesori", url: "http://127.0.0.1/a", headers: [] },
+        { name: "sesori", command: "/bin/x", args: [], env: [] },
+      ],
+      "duplicate MCP server name",
+    ],
+    ["a non-http url", [{ type: "http", name: "s", url: "file:///etc/passwd", headers: [] }], "http or https"],
+    ["an invalid url", [{ type: "http", name: "s", url: "not a url", headers: [] }], "not a valid URL"],
+    ["an oversized url", [{ type: "http", name: "s", url: `http://h/${"a".repeat(5000)}`, headers: [] }], "bounded"],
+    ["an empty command", [{ name: "s", command: "", args: [], env: [] }], "command"],
+    ["non-string args", [{ name: "s", command: "/bin/x", args: [1], env: [] }], "args"],
+  ])("rejects %s", (_label, mcpServers, message) => {
+    expect(() => parseMcpServers({ cwd, mcpServers })).toThrow(message);
+  });
+
+  it("rejects bad or duplicate headers and env entries without echoing their values", () => {
+    const secret = "Bearer very-secret-value";
+    const cases: unknown[] = [
+      { type: "http", name: "s", url: "http://h/mcp", headers: [{ name: "Bad Header", value: secret }] },
+      {
+        type: "http",
+        name: "s",
+        url: "http://h/mcp",
+        headers: [
+          { name: "Authorization", value: secret },
+          { name: "authorization", value: secret },
+        ],
+      },
+      { type: "http", name: "s", url: "http://h/mcp", headers: [{ name: "X", value: `${secret}\0` }] },
+      { name: "s", command: "/bin/x", args: [], env: [{ name: "1BAD", value: secret }] },
+      { type: "http", name: "s", url: "http://h/mcp", headers: Array.from({ length: 65 }, () => ({ name: "X", value: secret })) },
+    ];
+    for (const server of cases) {
+      let error: unknown;
+      try {
+        parseMcpServers({ cwd, mcpServers: [server] });
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toBeDefined();
+      expect(JSON.stringify(error)).not.toContain("very-secret-value");
+      expect(String(error)).not.toContain("very-secret-value");
+    }
+  });
+
+  it("caps the number of servers", () => {
+    const many = Array.from({ length: 33 }, (_, index) => ({ name: `s${index}`, command: "/bin/x", args: [], env: [] }));
+    expect(() => parseMcpServers({ cwd, mcpServers: many })).toThrow("bounded list");
+  });
+});
+
+it("advertises http MCP servers but not SSE", () => {
+  expect(createInitializeResponse().agentCapabilities?.mcpCapabilities).toEqual({ http: true, sse: false });
+});
+
+async function harness() {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-servers-"));
+  const home = join(dir, "home");
+  const project = join(dir, "project");
+  await cp(new URL("./fixtures/dsh-home", import.meta.url), home, { recursive: true });
+  await mkdir(project);
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  cleanups.push(async () => {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const context = await bootRuntime({ stateDir: join(dir, "state"), workspaceRoot: project });
+  const diagnostics: string[] = [];
+  let input!: ReadableStreamDefaultController<never>;
+  const { agent: adapter } = connectDurableSessionAgent({
+    createAgent: (client) =>
+      new DurableSessionAgent({
+        context,
+        connection: client,
+        diagnostics: { write: (message) => diagnostics.push(message) },
+        bindings: createMemorySubagentBindingStore(),
+      }),
+    stream: {
+      readable: new ReadableStream({ start(controller) { input = controller; } }),
+      writable: new WritableStream(),
+    },
+  });
+  // No model runs here: every agent step parks until it is cancelled.
+  context.on("agent/pre-step", async ({ signal }) => {
+    if (!signal.aborted) await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+    throw signal.reason;
+  });
+  cleanups.push(async () => {
+    input.close();
+    await adapter.dispose();
+    await context.fiber.dispose();
+  });
+  const agentOf = (sessionId: string): Agent => {
+    const agent = context.agents.get(SessionId(sessionId));
+    if (agent === undefined) throw new Error(`session ${sessionId} is not live`);
+    return agent;
+  };
+  const call = async (agent: Agent, name = TOOL) => {
+    const batch = await context.tools.execute({
+      agent,
+      signal: new AbortController().signal,
+      calls: [{ type: "tool-call", id: ToolCallId(crypto.randomUUID()), name, arguments: "{}" }],
+    });
+    return JSON.stringify(batch.results[0]?.result);
+  };
+  return { context, adapter, project, diagnostics, agentOf, call };
+}
+
+async function fixture(args: { secret: string; tokens: readonly string[] }): Promise<McpHttpFixture> {
+  const server = await startMcpHttpFixture(args);
+  cleanups.push(() => server.close());
+  return server;
+}
+
+const callsWith = (server: McpHttpFixture, token: string) =>
+  server.requests.filter((request) => request.method === "tools/call" && request.authorization === `Bearer ${token}`).length;
+
+describe("session-scoped MCP servers", () => {
+  it("lets concurrent sessions each mount their own `sesori` server without colliding", async () => {
+    const h = await harness();
+    const alpha = await fixture({ secret: "ALPHA-7731", tokens: ["token-a"] });
+    const bravo = await fixture({ secret: "BRAVO-4410", tokens: ["token-b"] });
+    const [a, b] = await Promise.all([
+      h.adapter.newSession({ cwd: h.project, mcpServers: [http({ url: alpha.url, token: "token-a" })] }),
+      h.adapter.newSession({ cwd: h.project, mcpServers: [http({ url: bravo.url, token: "token-b" })] }),
+    ]);
+    const plain = await h.adapter.newSession({ cwd: h.project, mcpServers: [] });
+
+    expect(h.context.tools.get(TOOL, h.agentOf(a.sessionId))).toBeDefined();
+    expect(h.context.tools.get(TOOL, h.agentOf(b.sessionId))).toBeDefined();
+    expect(h.context.tools.get(TOOL, h.agentOf(plain.sessionId))).toBeUndefined();
+    expect(h.context.tools.get(TOOL)).toBeUndefined();
+
+    expect(await h.call(h.agentOf(a.sessionId))).toContain("ALPHA-7731");
+    expect(await h.call(h.agentOf(b.sessionId))).toContain("BRAVO-4410");
+    expect(callsWith(alpha, "token-a")).toBe(1);
+    expect(callsWith(bravo, "token-b")).toBe(1);
+    expect([...alpha.requests, ...bravo.requests].every((request) => request.authorization !== undefined)).toBe(true);
+
+    // Closing one session tears down only its own connection.
+    await expect.poll(() => alpha.openStreams()).toBe(1);
+    await h.adapter.closeSession({ sessionId: a.sessionId });
+    await expect.poll(() => alpha.openStreams()).toBe(0);
+    expect(bravo.openStreams()).toBe(1);
+    expect(await h.call(h.agentOf(b.sessionId))).toContain("BRAVO-4410");
+    expect(callsWith(bravo, "token-b")).toBe(2);
+    expect(h.diagnostics.join("")).not.toContain("token-");
+  });
+
+  it("reconnects with the fresh token on session/load, both after close and while resident", async () => {
+    const h = await harness();
+    const server = await fixture({ secret: "SECRET", tokens: ["old-token", "new-token", "newest-token"] });
+    const { sessionId } = await h.adapter.newSession({ cwd: h.project, mcpServers: [http({ url: server.url, token: "old-token" })] });
+    expect(await h.call(h.agentOf(sessionId))).toContain("SECRET");
+
+    // Resident load with a rotated token remounts in place.
+    await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: [http({ url: server.url, token: "new-token" })] });
+    expect(await h.call(h.agentOf(sessionId))).toContain("SECRET");
+    expect(callsWith(server, "new-token")).toBe(1);
+    await expect.poll(() => server.openStreams()).toBe(1);
+
+    // An identical list keeps the live connection.
+    const initializes = server.requests.filter((request) => request.method === "initialize").length;
+    await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: [http({ url: server.url, token: "new-token" })] });
+    expect(server.requests.filter((request) => request.method === "initialize").length).toBe(initializes);
+
+    // A load after close rebuilds the Agent with the list it is given.
+    await h.adapter.closeSession({ sessionId });
+    await expect.poll(() => server.openStreams()).toBe(0);
+    await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: [http({ url: server.url, token: "newest-token" })] });
+    expect(await h.call(h.agentOf(sessionId))).toContain("SECRET");
+    expect(callsWith(server, "newest-token")).toBe(1);
+    expect(callsWith(server, "old-token")).toBe(1);
+
+    // Loading without servers removes the tools.
+    await h.adapter.loadSession({ sessionId, cwd: h.project, mcpServers: [] });
+    expect(h.context.tools.get(TOOL, h.agentOf(sessionId))).toBeUndefined();
+    await expect.poll(() => server.openStreams()).toBe(0);
+  });
+
+  it("lets delegated sub-agents use the session's MCP tools", async () => {
+    const h = await harness();
+    const server = await fixture({ secret: "PARENT-SECRET", tokens: ["parent-token"] });
+    const { sessionId } = await h.adapter.newSession({
+      cwd: h.project,
+      mcpServers: [http({ url: server.url, token: "parent-token" })],
+    });
+    const root = h.agentOf(sessionId);
+    const started: SessionId[] = [];
+    h.context.on("subagent/start", ({ id }) => {
+      started.push(id);
+    });
+    const controller = new AbortController();
+    const launched = await h.context.tools.execute({
+      agent: root,
+      signal: controller.signal,
+      calls: [{
+        type: "tool-call",
+        id: ToolCallId(crypto.randomUUID()),
+        name: "subagent",
+        arguments: JSON.stringify({ description: "child", prompt: "wait" }),
+      }],
+    });
+    expect(launched.results[0]?.result.isError).not.toBe(true);
+    const childId = started.at(-1);
+    if (childId === undefined) throw new Error("the delegation started no child");
+    const child = h.agentOf(String(childId));
+
+    // Deliberate: the child inherits its parent's scoped MCP registrations and calls the same server.
+    expect(h.context.tools.get(TOOL, child)).toBeDefined();
+    expect(await h.call(child)).toContain("PARENT-SECRET");
+    expect(callsWith(server, "parent-token")).toBe(1);
+    await h.adapter.extMethod("deepseek/session/stop", { kind: "session", sessionId });
+  });
+
+  it("keeps session/new working when a server is unreachable", async () => {
+    const h = await harness();
+    const gone = await startMcpHttpFixture({ secret: "unused", tokens: ["t"] });
+    await gone.close();
+    const { sessionId } = await h.adapter.newSession({
+      cwd: h.project,
+      mcpServers: [http({ url: gone.url, token: "unreachable-token" })],
+    });
+    expect(h.context.tools.get(TOOL, h.agentOf(sessionId))).toBeUndefined();
+    expect(h.diagnostics.join("")).not.toContain("unreachable-token");
+  });
+
+  it("rejects invalid entries at session/new and session/load", async () => {
+    const h = await harness();
+    const sse = { type: "sse", name: "sesori", url: "http://127.0.0.1/mcp", headers: [] } as McpServer;
+    await expect(h.adapter.newSession({ cwd: h.project, mcpServers: [sse] })).rejects.toThrow();
+    const { sessionId } = await h.adapter.newSession({ cwd: h.project, mcpServers: [] });
+    await expect(
+      h.adapter.loadSession({
+        sessionId,
+        cwd: h.project,
+        mcpServers: [
+          http({ url: "http://127.0.0.1/a", token: "x" }),
+          http({ url: "http://127.0.0.1/b", token: "y" }),
+        ],
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("mounts stdio servers in the session cwd with their env", async () => {
+    const h = await harness();
+    const { sessionId } = await h.adapter.newSession({
+      cwd: h.project,
+      mcpServers: [{
+        name: "sesori",
+        command: process.execPath,
+        args: [fileURLToPath(new URL("./fixtures/mcp_stdio_server.mjs", import.meta.url))],
+        env: [{ name: "FIXTURE_SECRET", value: "STDIO-SECRET" }],
+      }],
+    });
+    const output = await h.call(h.agentOf(sessionId));
+    expect(output).toContain("STDIO-SECRET");
+    expect(output).toContain(h.project.split("/").at(-1));
+  });
+});

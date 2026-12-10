@@ -10,6 +10,6 @@
   },
   "deepSeekHarnessVersion": "0.2.2-rc.5",
   "consumerRepository": "sesori-ai/sesori_apps_monorepo",
-  "consumerCommit": "718c9a2a81711259cebfe2c5cb1a5ef4ba0db588",
+  "consumerCommit": "aaf2fe40032af9d40f6468d82670b9747558caeb",
   "protocolSourceCommit": "9731711f079dc0d7acf7e5eff29c81a3622bc4a0"
 }

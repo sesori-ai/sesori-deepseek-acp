@@ -21,6 +21,22 @@ node dist/src/bin.js serve --state-dir /absolute/writable/directory
 warning; plugins should use stderr or a Harness logger. Local diagnostics never
 include protocol frames, prompts, transcripts, credentials, or tool payloads.
 
+## Client MCP servers
+
+`initialize` advertises `mcpCapabilities.http`. `session/new` and
+`session/load` accept ACP `mcpServers` entries of type `http` (streamable HTTP,
+with headers) and stdio (`command`, `args`, `env`, run in the session `cwd`).
+SSE and ACP-transport entries, names outside `[A-Za-z0-9_-]{1,32}`, and
+duplicate names are rejected with `invalid params`. Each session mounts its own
+`@deepseek-ai/dsh-mcp-client` instances in its Agent scope, so concurrent
+sessions can each use a server with the same name and its own credentials. The
+tools appear as `mcp__<server>__<tool>` and run without a permission prompt,
+since the client chose to attach them. Delegated sub-agents mount their
+parent's servers too. A server that can't be reached within 10 seconds is
+logged and skipped; the session still starts. Closing the session disconnects
+its servers; `session/load` with a changed list, such as a rotated token,
+reconnects. Header and env values are never logged.
+
 ## Sesori profile plugins
 
 Install DeepSeek plugin bundles into the dedicated profile with the normal

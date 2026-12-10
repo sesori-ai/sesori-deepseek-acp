@@ -68,6 +68,13 @@ import type {} from "@deepseek-ai/dsh-tool-todo";
 import type {} from "@deepseek-ai/dsh-tools";
 import { createInitializeResponse, INITIALIZE_METADATA_KEY } from "./protocol.js";
 import type { SubagentBindingStore } from "./subagent_bindings.js";
+import {
+  mountMcpServers,
+  parseMcpServers,
+  remountMcpServers,
+  type McpMount,
+  type McpServerConfig,
+} from "./mcp_servers.js";
 import { validateProtocolValue } from "./schema.js";
 
 const LIST_PAGE_SIZE = 100;
@@ -447,14 +454,14 @@ function validateSetup(args: {
   cwd: string;
   mcpServers: readonly unknown[];
   additionalDirectories?: readonly string[];
-}): void {
+}): McpServerConfig[] {
   if (args.cwd.length > MAX_PATH_LENGTH || !isAbsolute(args.cwd)) {
     throw invalidParams("cwd must be an absolute bounded path");
   }
-  if (args.mcpServers.length > 0) throw invalidParams("MCP servers are not supported");
   if ((args.additionalDirectories?.length ?? 0) > 0) {
     throw invalidParams("additional directories are not supported");
   }
+  return parseMcpServers({ mcpServers: args.mcpServers, cwd: args.cwd });
 }
 
 function compareHeaders(left: SessionHeader, right: SessionHeader): number {
@@ -1115,6 +1122,8 @@ export class DurableSessionAgent {
   readonly #loads = new Map<SessionId, Promise<void>>();
   readonly #closes = new Map<SessionId, Promise<CloseSessionResponse>>();
   readonly #children = new Map<SessionId, ChildRecord>();
+  /** Client-supplied MCP servers mounted in each owned session Agent; they dispose with the Agent. */
+  readonly #mcpMounts = new WeakMap<Agent, McpMount>();
   readonly #callScope = new AsyncLocalStorage<SubagentCallScope | undefined>();
   readonly #assistantAttempts = new Map<string, { turn: number; step: number }>();
   readonly #hooks: (() => void)[] = [];
@@ -1154,6 +1163,18 @@ export class DurableSessionAgent {
         view === undefined ? undefined : { callId: String(exec.callId), agentId: agent.id, view },
         next,
       );
+    }));
+    // Delegated children are created in the subagent manager's scope, not below their parent's
+    // Agent scope, so they don't see the parent's MCP tools on their own. Sesori's agents need the
+    // session's tools, so each child mounts its parent's servers before its first step.
+    this.#hooks.push(this.#context.on("agent/created", async ({ agent }) => {
+      const parentId = agent.session.header.parentSession;
+      if (parentId === undefined || this.#mcpMounts.has(agent)) return undefined;
+      const parent = this.#context.agents.get(parentId);
+      const inherited = parent === undefined ? undefined : this.#mcpMounts.get(parent);
+      if (inherited === undefined || inherited.servers.length === 0) return undefined;
+      this.#mcpMounts.set(agent, await mountMcpServers({ agentContext: agent.ctx, servers: inherited.servers }));
+      return undefined;
     }));
     this.#hooks.push(this.#context.on("subagent/start", (info: SubagentRunInfo) => {
       this.#childStarted(info);
@@ -1268,7 +1289,7 @@ export class DurableSessionAgent {
 
   async newSession(params: NewSessionRequest): Promise<NewSessionResponse> {
     this.#assertOpen();
-    validateSetup(params);
+    const mcpServers = validateSetup(params);
     const sessionId = SessionId(randomUUID());
     const creationDone = Promise.withResolvers<void>();
     void creationDone.promise.catch(() => undefined);
@@ -1280,8 +1301,11 @@ export class DurableSessionAgent {
         sessionId,
         meta: { cwd: params.cwd },
         agentOptions: this.#defaultSelection(),
-        setup: (agentContext) => {
+        setup: async (agentContext, agent) => {
           installModelSelection(agentContext);
+          if (mcpServers.length > 0) {
+            this.#mcpMounts.set(agent, await mountMcpServers({ agentContext, servers: mcpServers }));
+          }
         },
       });
       if (this.#closed) throw new Error("adapter disposed during session creation");
@@ -1322,7 +1346,7 @@ export class DurableSessionAgent {
 
   async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
     this.#assertOpen();
-    validateSetup(params);
+    const mcpServers = validateSetup(params);
     const sessionId = parseSessionId(params.sessionId);
     const closing = this.#closes.get(sessionId);
     if (closing !== undefined) {
@@ -1359,6 +1383,10 @@ export class DurableSessionAgent {
           throw new Error("owned session is no longer registered");
         }
         handle = resident.handle;
+        // A resident Agent keeps its scope, so a changed list (a rotated token) is remounted in place.
+        const mount = this.#mcpMounts.get(handle.agent) ?? { agentContext: handle.agent.ctx, servers: [], fibers: [] };
+        const remounted = await remountMcpServers({ mount, servers: mcpServers });
+        if (remounted !== mount) this.#mcpMounts.set(handle.agent, remounted);
       } else {
         if (this.#context.agents.get(sessionId) !== undefined) {
           throw new Error("session is already owned outside this ACP connection");
@@ -1366,12 +1394,15 @@ export class DurableSessionAgent {
         handle = await this.#context.agents.resume({
           resumeSessionId: sessionId,
           agentOptions: this.#defaultSelection(),
-          setup: (agentContext) => {
+          setup: async (agentContext, agent) => {
             installModelSelection(agentContext);
+            if (mcpServers.length > 0) {
+              this.#mcpMounts.set(agent, await mountMcpServers({ agentContext, servers: mcpServers }));
+            }
           },
         });
         resumed = true;
-        if (this.#closed || this.#sessions.has(sessionId)) {
+          if (this.#closed || this.#sessions.has(sessionId)) {
           throw new Error("adapter ownership changed during session load");
         }
         this.#sessions.set(sessionId, {

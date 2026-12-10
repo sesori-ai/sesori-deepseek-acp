@@ -403,7 +403,7 @@ describe("durable ACP sessions", () => {
     );
     await expect(
       state.agent.newSession({ cwd: "/project", mcpServers: [{} as never] }),
-    ).rejects.toThrow("MCP servers are not supported");
+    ).rejects.toThrow("MCP server name must match");
     await expect(
       state.agent.newSession({
         cwd: "/project",

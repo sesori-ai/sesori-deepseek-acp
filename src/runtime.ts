@@ -216,6 +216,10 @@ interface ProfileEntryLocation {
   entry: EntryOptions;
 }
 
+function isEntryLike(value: unknown): value is EntryOptions {
+  return typeof value === "object" && value !== null && typeof (value as { name?: unknown }).name === "string";
+}
+
 function profileEntryLocations(args: { entries: EntryOptions[] }): ProfileEntryLocation[] {
   const locations: ProfileEntryLocation[] = [];
   const pending = args.entries.map((entry) => ({ enabled: true, entry }));
@@ -512,9 +516,11 @@ function composeRuntimeProfileLayers(args: {
   ];
   for (const patch of patches) {
     if (patch.insert !== undefined) profileEntryLocations({ entries: patch.insert });
+    // Include walks a patched group's entries recursively, so a cyclic YAML alias there must be rejected first.
+    if (Array.isArray(patch.config)) profileEntryLocations({ entries: patch.config.filter(isEntryLike) });
   }
   const warnings: string[] = [];
-  const entries = applyEntryPatches([], structuredClone(patches), (message, ...values) => {
+  const { data: entries } = applyEntryPatches([], structuredClone(patches), (message, ...values) => {
     warnings.push(`${message} ${values.map(String).join(" ")}`.trim());
   });
   if (warnings.length > 0) {

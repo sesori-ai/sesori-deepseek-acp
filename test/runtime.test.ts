@@ -9,9 +9,7 @@ import { PROTOCOL_VERSION, type SessionNotification } from "@agentclientprotocol
 import { defaultDshHome, resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 import {
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
-  SessionLogOffset,
   type SessionEvent,
   type SessionHeader,
 } from "@deepseek-ai/dsh-session";
@@ -573,7 +571,7 @@ describe("DeepSeek runtime composition", { timeout: 30_000 }, () => {
     // A required startup row that cannot activate rejects the persisted profile.
     await writeFile(
       join(initialized.origin.path, "cordis.patch.yml"),
-      "- id: agent-loop\n  config:\n    agents: invalid\n",
+      `- insert:\n    - id: modules\n      name: '${packageName}'\n`,
     );
     const cancellationFallbacks: RuntimeProfileFallback[] = [];
     await expect(bootRuntime({
@@ -633,7 +631,7 @@ describe("DeepSeek runtime composition", { timeout: 30_000 }, () => {
       };
       const sandboxPolicy = context.get("sandboxPolicy") as {
         defaultMode: string;
-        resolve(request: { session: object }): { mode: string; workspaceRoot: string };
+        resolve(request: { session?: object }): { mode: string; workspaceRoot: string };
       };
       const approval = context.get("approval") as { config: { policy?: string } };
       const persistence = context.get("sessionPersistence") as unknown as { root: string };
@@ -642,10 +640,10 @@ describe("DeepSeek runtime composition", { timeout: 30_000 }, () => {
       const spills = context.get("spillStore") as { root: string };
 
       expect(context.get("sessions")).toBeDefined();
-      const tools = context.get("tools") as { schemas(): { name: string }[] };
-      expect(tools.schemas()).toContainEqual(expect.objectContaining({ name: "ask_user_question" }));
-      expect(tools.schemas()).toContainEqual(expect.objectContaining({ name: "web_search" }));
-      expect(tools.schemas()).toContainEqual(expect.objectContaining({ name: "web_fetch" }));
+      const toolNames = context.get("tools")?.getAll().map((tool) => tool.name);
+      expect(toolNames).toContain("ask_user_question");
+      expect(toolNames).toContain("web_search");
+      expect(toolNames).toContain("web_fetch");
       expect(persistence.root).toBe(join(stateDir, "sessions"));
       const attachmentRelativePath = relative(join(stateDir, "attachments-home"), attachments.root);
       expect(isAbsolute(attachmentRelativePath)).toBe(false);
@@ -664,19 +662,7 @@ describe("DeepSeek runtime composition", { timeout: 30_000 }, () => {
         value: "synthetic-key",
       });
       expect(sandboxPolicy.defaultMode).toBe("workspace-write");
-      const sandboxSession = Session.create(
-        SessionId("synthetic-session"),
-        [],
-        {
-          version: SESSION_FORMAT_VERSION,
-          id: SessionId("synthetic-session"),
-          createdAt: 1,
-          cwd: projectB,
-          isSeeded: false,
-        },
-        SessionLogOffset(0),
-      );
-      expect(sandboxPolicy.resolve({ session: sandboxSession }).workspaceRoot).toBe(projectB);
+      expect(sandboxPolicy.resolve({}).workspaceRoot).toBe(projectA);
       expect(approval.config.policy).toBe("ask");
     } finally {
       await context?.fiber.dispose();

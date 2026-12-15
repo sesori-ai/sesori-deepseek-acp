@@ -8,7 +8,7 @@ import {
   type AgentContext,
   type Stream,
 } from "@agentclientprotocol/sdk/unstable";
-import type { Context, Fiber } from "@deepseek-ai/cordis";
+import { Context, type Fiber } from "@deepseek-ai/cordis";
 import { formatDiagnostic } from "./errors.js";
 import {
   bootRuntime,
@@ -256,8 +256,8 @@ async function runStdioServer(args: ServeStdioArguments): Promise<void> {
             transportShutdown = activeConnection.closed
               .then(() => activeServer.dispose(), () => activeServer.dispose())
               .then(
-                () => transportContext.root.fiber.dispose(),
-                () => transportContext.root.fiber.dispose(),
+                () => transportContext[Context.root].fiber.dispose(),
+                () => transportContext[Context.root].fiber.dispose(),
               );
             void transportShutdown.catch(() => undefined);
           },

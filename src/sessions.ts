@@ -56,12 +56,12 @@ import type { AskUserQuestionAnswer } from "@deepseek-ai/dsh-user-questions";
 import type {} from "@deepseek-ai/dsh-llm-retry/types";
 import type {} from "@deepseek-ai/dsh-compaction/types";
 import {
+  isAppendSurfaceEvent,
   KNOWN_SESSION_EVENT_TYPES,
   SessionId,
   type SessionEvent,
   type SessionHeader,
 } from "@deepseek-ai/dsh-session";
-import { isAppendSurfaceEvent } from "@deepseek-ai/dsh-session/surface";
 import type { SessionInspection } from "@deepseek-ai/dsh-session-persistence";
 import { SessionTitleInvalidError } from "@deepseek-ai/dsh-session-title";
 import { SubagentError, type SubagentRunEndInfo, type SubagentRunInfo } from "@deepseek-ai/dsh-subagent";
@@ -1171,7 +1171,7 @@ export class DurableSessionAgent {
         view === undefined ? undefined : { callId: String(exec.callId), agentId: agent.id, view },
         next,
       );
-      // A call that starts while its tree's MCP clients are being replaced waits for the new ones,
+      // A call that starts while its tree's MCP clients are being replaced waits for the remount,
       // so the remount never closes a connection under a call.
       const remount = this.#mcpRemountOf(agent);
       return remount === undefined ? run() : remount.then(run);
@@ -2665,8 +2665,9 @@ export class DurableSessionAgent {
    * no tool call loses its connection mid-flight. An unchanged list restarts only idle Agents'
    * clients, which revives a client that gave up reconnecting and leaves a running sub-agent's
    * connection alone. The busy check and the gate are set in the same tick: tool calls in the tree
-   * that start afterwards wait in `tools/execute` until the new clients are up. A step that starts
-   * meanwhile may list the tree's MCP tools as missing for that one step.
+   * that start afterwards wait in `tools/execute` until the new clients are up, so none runs on a closing
+   * connection; the harness resolves a batch's tools before that hook, so such a call then fails as an
+   * unknown tool. A step that starts meanwhile may list the tree's MCP tools as missing for that one step.
    *
    * On failure every Agent this remount touched is left with nothing mounted, so the tree never
    * mixes the old and new lists; the failed `session/load` is retried with the full list.

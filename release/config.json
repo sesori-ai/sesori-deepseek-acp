@@ -1,15 +1,15 @@
 {
-  "nodeVersion": "26.14.0",
+  "nodeVersion": "26.15.0",
   "nodeSha256": {
-    "darwin-arm64": "57b68150e469154b550b3c7cc37311c53daeeb8517641d601e40c53e4c8ce26a",
-    "darwin-x64": "01aaf60d9c3b1c31f455775aa9d5412505b1de6298e50ce1d5d9adb3f2076b1a",
-    "linux-arm64": "99064162db575e6a4cf77a6c34ea278b41d535808078766ec6ebd833915e872b",
-    "linux-x64": "9d71dc178e15eb59247e7acfc863b1ad501d0c8feffbec81ff775d43cfb0e8f1",
-    "windows-arm64": "0ac064b041fe012ca8f95ee97f021f1d9538bb01b891d069a26a1874d1a17c20",
-    "windows-x64": "3a86e25cddbf8d669289f91130c59ba6b0d4a0f4726a5a1d85f26ea50806920c"
+    "darwin-arm64": "301ba5407ac685098145d542eebcba79937595064d4b65a57a94321821c2cf1f",
+    "darwin-x64": "6ea62e191315c53c3151e0e28ea4bf7c170b72872774d34f9d7176b5f411aa22",
+    "linux-arm64": "9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af",
+    "linux-x64": "8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6",
+    "windows-arm64": "bc314197252db356d936f0e3d9c5e6f7fe3440769d1e34360994dae99cbdf32b",
+    "windows-x64": "879421a4c4fc4c77a55c8e12ac1e1dadb3c4d4a52292d89d86a853468ba97f53"
   },
-  "deepSeekHarnessVersion": "0.2.2-rc.5",
+  "deepSeekHarnessVersion": "0.3.0-rc.2",
   "consumerRepository": "sesori-ai/sesori_apps_monorepo",
-  "consumerCommit": "aaf2fe40032af9d40f6468d82670b9747558caeb",
+  "consumerCommit": "5b4aa99c19926c29743c26b2ff62880f538292ff",
   "protocolSourceCommit": "9731711f079dc0d7acf7e5eff29c81a3622bc4a0"
 }

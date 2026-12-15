@@ -423,7 +423,9 @@ describe("session-scoped MCP servers", () => {
     expect(await h.call(root)).toContain("LATE-SECRET");
   });
 
-  it("holds a tool call that starts during a remount until the new client is up", async () => {
+  // Since DeepSeek Harness 0.3.0 a batch resolves its tool entries before `tools/execute`, so a call that starts
+  // while the old client is gone can no longer reach the new one. The gate still keeps it off the closing connection.
+  it("holds a tool call that starts during a remount until the new client is up, then fails it cleanly", async () => {
     const h = await harness();
     let hold: PromiseWithResolvers<void> | undefined;
     const server = await fixture({
@@ -452,7 +454,8 @@ describe("session-scoped MCP servers", () => {
 
     hold.resolve();
     await load;
-    expect(await call).toContain("HELD-SECRET");
+    expect(await call).toContain("UNKNOWN_TOOL");
+    expect(await h.call(root)).toContain("HELD-SECRET");
     const calls = server.requests.filter((request) => request.method === "tools/call");
     expect(calls.at(-1)?.session).toBe(initializes().at(-1)?.session);
   });

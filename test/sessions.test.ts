@@ -3,6 +3,7 @@ import type { Context } from "@deepseek-ai/cordis";
 import type { Agent, AgentHandle, AgentOptions, ModelSelection } from "@deepseek-ai/dsh-agent";
 import { CommandId } from "@deepseek-ai/dsh-commands";
 import { LlmAttemptId, type StreamChunk } from "@deepseek-ai/dsh-llm";
+import { approveEscalation } from "@deepseek-ai/dsh-sandbox";
 import {
   SESSION_FORMAT_VERSION,
   SessionId,
@@ -11,7 +12,7 @@ import {
   type SessionHeader,
 } from "@deepseek-ai/dsh-session";
 import { describe, expect, it, vi } from "vitest";
-import { DurableSessionAgent, type AcpClientConnection } from "../src/sessions.ts";
+import { DurableSessionAgent, sandboxEscalation, type AcpClientConnection } from "../src/sessions.ts";
 import { createMemorySubagentBindingStore, type SubagentBindingStore } from "../src/subagent_bindings.ts";
 
 interface SessionServices {
@@ -2330,6 +2331,84 @@ describe("durable ACP sessions", () => {
     expect((updates[1]!.update as { content?: unknown[] }).content).toEqual([
       { type: "diff", path: "file.txt", oldText: "old", newText: "new" },
     ]);
+  });
+
+  it("passes on the sandbox mode and reason the harness asks for", async () => {
+    // The harness's own code writes the sentence, so a new wording fails here.
+    const reasons: string[] = [];
+    for (const host of [undefined, { name: "build-box", directory: "/work: a" }]) {
+      await approveEscalation(
+        {
+          requestedMode: "danger-full-access",
+          effectiveMode: "workspace-write",
+          justification: "Copy it: to\nthe desktop",
+          subject: "command",
+          ...(host === undefined ? {} : { host }),
+        },
+        {
+          approver: {
+            request: async ({ reason }) => {
+              reasons.push(reason);
+              return "allowed-once" as const;
+            },
+          },
+          agent: {},
+          toolName: "bash",
+          callId: "call-1",
+        },
+      );
+    }
+    expect(reasons).toHaveLength(2);
+    for (const reason of reasons) {
+      const metadata = sandboxEscalation(reason)._meta?.["sesori.ai/deepseek"];
+      expect(metadata).toMatchObject({ sandboxEscalation: { mode: "danger-full-access" } });
+    }
+    expect(sandboxEscalation(reasons[0])._meta).toEqual({
+      "sesori.ai/deepseek": {
+        sandboxEscalation: { mode: "danger-full-access", reason: "Copy it: to\nthe desktop" },
+      },
+    });
+
+    const state = services();
+    const created = await state.agent.newSession({ cwd: "/project", mcpServers: [] });
+    const agent = state.live.get(created.sessionId)!.agent;
+    state.requestPermission.mockResolvedValue({ outcome: { outcome: "selected", optionId: "allow-once" } });
+    for (const reason of [reasons[0], "a hook asks", undefined]) {
+      await state.invoke("approval/request", { agent, callId: "call-1", toolName: "bash", reason }, async () => "unavailable");
+    }
+    expect(state.requestPermission.mock.calls.map(([request]) => request._meta !== undefined)).toEqual([true, false, false]);
+  });
+
+  it("reports a shell step's exit code", async () => {
+    const state = services();
+    state.contextServices.set("tools", {
+      get: () => ({ presentResult: () => ({ card: "terminal", output: "no such file", exitCode: 2 }) }),
+    });
+    const created = await state.agent.newSession({ cwd: "/project", mcpServers: [] });
+    const handle = state.live.get(created.sessionId)!;
+    state.invoke("session/event", handle.agent.session, {
+      type: "tool/call",
+      data: { turn: 1, step: 1, callId: "call-1", name: "bash", arguments: "{}" },
+    });
+    state.invoke("session/event", handle.agent.session, {
+      type: "tool/result",
+      surfaceOp: "append",
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          id: "result",
+          role: "tool",
+          source: { kind: "tool", callId: "call-1", tool: "bash" },
+          toolCallId: "call-1",
+          content: [],
+          isError: false,
+        },
+      },
+    });
+    await expect
+      .poll(() => state.updates.map(({ update }) => update))
+      .toContainEqual(expect.objectContaining({ toolCallId: "call-1", rawOutput: { exitCode: 2 } }));
   });
 
   it("round trips owned approvals and structured questions", async () => {

@@ -870,10 +870,12 @@ async function projectSessionEvent(args: EventProjection, event: SessionEvent): 
               title?: string;
               content?: ContentBlock[];
               output?: string;
+              exitCode?: number;
               diffs?: { path: string; oldText: string | null; newText: string }[];
             }
           | undefined;
         if (view?.title !== undefined) update.title = view.title;
+        if (view?.exitCode !== undefined) update.rawOutput = { exitCode: view.exitCode };
         if (view?.card === "diff") {
           update.content = (view.diffs ?? []).map((diff) => ({ type: "diff", ...diff }));
         } else if (view?.card === "terminal" && view.output !== undefined) {
@@ -1016,6 +1018,17 @@ function replaySubagentResult(args: {
 
 function hasSubagentCall(events: readonly SessionEvent[]): boolean {
   return events.some((event) => event.type === "tool/call" && SUBAGENT_TOOL_DEFAULT_MODES.has(event.data.name));
+}
+
+/**
+ * The sandbox mode an approval widens this one step to, and the model's reason.
+ * The harness hands both over only inside its audit sentence; any other
+ * approval has no such sentence and gets no metadata.
+ */
+export function sandboxEscalation(reason: string | undefined): Pick<RequestPermissionRequest, "_meta"> {
+  const [, mode, justification] = /^escalate sandbox to ([a-z-]+)(?: on .+? in .+?)?: (.*)$/s.exec(reason ?? "") ?? [];
+  if (mode === undefined || justification === undefined) return {};
+  return { _meta: { [PROMPT_METADATA_KEY]: { sandboxEscalation: { mode, reason: justification } } } };
 }
 
 function updateMetadata(
@@ -1250,6 +1263,7 @@ export class DurableSessionAgent {
           return this.#connection.requestPermission({
             sessionId: String(request.agent.id),
             toolCall: { toolCallId: String(request.callId) },
+            ...sandboxEscalation(request.reason),
             options: [
               { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
               { optionId: "reject-once", name: "Reject", kind: "reject_once" },
